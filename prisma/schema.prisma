@@ -1,0 +1,638 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum Role {
+  CITIZEN
+  DRIVER
+  MONITOR
+  CONTRACTOR
+}
+
+enum BinStatus {
+  EMPTY
+  HALF_FULL
+  FULL
+  OVERFLOWING
+  DAMAGED
+}
+
+enum ComplaintStatus {
+  PENDING_AI // Just submitted, AI is analyzing photo
+  AI_REJECTED // AI confidence too low, complaint rejected
+  PENDING_REVIEW // AI uncertain (50-85%), needs human review
+  OPEN // AI approved, visible on dashboard
+  ASSIGNED // Assigned to a contractor
+  IN_PROGRESS // Contractor accepted and is working
+  RESOLVED // Contractor submitted before+after photos
+  CLOSED // Monitor verified, points awarded to citizen
+}
+
+enum IssueType {
+  OVERFLOWING_BIN
+  DAMAGED_BIN
+  GARBAGE_ON_ROAD
+  MISSING_BIN
+  OTHER
+}
+
+enum PointReason {
+  COMPLAINT_VERIFIED // AI approved citizen photo (+10)
+  COMPLAINT_RESOLVED // Complaint fully closed (+50)
+  FIRST_IN_AREA // First to report issue in that location (+25)
+  FAST_RESOLUTION // Resolved under 2 hours (+20)
+  MONTHLY_BONUS // 5 valid reports in a month (+100)
+  FAKE_REPORT_PENALTY // AI rejected the photo (-20)
+  DUPLICATE_PENALTY // Duplicate complaint submitted (-10)
+}
+
+enum CitizenLevel {
+  NEWCOMER // 0 - 199 pts
+  REPORTER // 200 - 499 pts
+  ACTIVIST // 500 - 999 pts
+  CHAMPION // 1000 - 1999 pts
+  LEGEND // 2000+ pts
+}
+
+enum NotificationType {
+  // Citizen notifications
+  COMPLAINT_SUBMITTED // Complaint received, AI analyzing
+  COMPLAINT_AI_APPROVED // Your complaint was verified
+  COMPLAINT_AI_REJECTED // Your complaint was rejected
+  COMPLAINT_ASSIGNED // Your complaint assigned to contractor
+  COMPLAINT_IN_PROGRESS // Contractor is on the way
+  COMPLAINT_RESOLVED // Issue fixed, please rate
+  POINTS_EARNED // You earned credit points
+  POINTS_REDEEMED // Points redeemed successfully
+  LEVEL_UP // Citizen leveled up
+  TRUCK_NEARBY // Garbage truck is near your street
+
+  // Driver notifications
+  ROUTE_ASSIGNED // New route assigned for today
+  COMPLAINT_TASK_ASSIGNED // New complaint task assigned to driver
+  SHIFT_REMINDER // Shift starting reminder
+  ROUTE_UPDATED // Route changed due to new urgent bins
+
+  // Contractor notifications
+  COMPLAINT_NEW_ASSIGNED // New complaint assigned to your company
+  SCORE_UPDATED // Monthly score calculated
+  PAYMENT_PROCESSED // Payment status update
+  LOW_SCORE_WARNING // Score dropped below threshold
+
+  // Monitor notifications
+  TRUCK_DEVIATION // Truck went off route
+  BIN_OVERFLOWING // Bin fill level critical
+  COMPLAINT_ESCALATED // Complaint unresolved too long
+  DRIVER_INACTIVE // Driver not updating location
+  DAILY_REPORT_READY // End of day report generated
+}
+
+enum NotificationStatus {
+  UNREAD
+  READ
+  DISMISSED
+}
+
+enum RewardStatus {
+  AVAILABLE
+  REDEEMED
+  EXPIRED
+}
+
+enum PaymentStatus {
+  PENDING
+  APPROVED
+  PAID
+  DISPUTED
+  HELD
+}
+
+enum ShiftStatus {
+  SCHEDULED
+  ACTIVE
+  COMPLETED
+  MISSED
+}
+
+enum RouteStatus {
+  PENDING
+  ACTIVE
+  COMPLETED
+  PARTIAL
+}
+
+// ============================================================
+// USER & ROLES
+// ============================================================
+
+model User {
+  id        String   @id @default(uuid())
+  name      String
+  email     String   @unique
+  phone     String   @unique
+  password  String
+  role      Role
+  avatar    String?
+  isActive  Boolean  @default(true)
+  fcmToken  String? // Firebase Cloud Messaging token for push notifications
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Role-specific profiles
+  citizen    Citizen?
+  driver     Driver?
+  monitor    Monitor?
+  contractor ContractorUser?
+
+  // Notifications sent to this user
+  notifications Notification[]
+
+  @@map("users")
+}
+
+model Citizen {
+  id          String       @id @default(uuid())
+  userId      String       @unique
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  totalPoints Int          @default(0)
+  level       CitizenLevel @default(NEWCOMER)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  complaints  Complaint[]
+  pointLogs   PointLog[]
+  redemptions Redemption[]
+
+  @@map("citizens")
+}
+
+model Driver {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseNo String
+  isOnDuty  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  truck          Truck?
+  collectionLogs CollectionLog[]
+  shifts         Shift[]
+  locationLogs   DriverLocationLog[]
+
+  @@map("drivers")
+}
+
+model Monitor {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  wardId    String?
+  ward      Ward?    @relation(fields: [wardId], references: [id])
+  createdAt DateTime @default(now())
+
+  @@map("monitors")
+}
+
+// Contractor company user (admin of a contractor company)
+model ContractorUser {
+  id           String     @id @default(uuid())
+  userId       String     @unique
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contractorId String
+  contractor   Contractor @relation(fields: [contractorId], references: [id])
+  createdAt    DateTime   @default(now())
+
+  @@map("contractor_users")
+}
+
+// ============================================================
+// LOCATION — WARDS
+// ============================================================
+
+model Ward {
+  id         String   @id @default(uuid())
+  name       String
+  city       String
+  state      String
+  boundaries Json // GeoJSON polygon for ward boundaries
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  monitors    Monitor[]
+  bins        Bin[]
+  contractors ContractorWard[]
+  routes      Route[]
+
+  @@map("wards")
+}
+
+// ============================================================
+// BINS
+// ============================================================
+
+model Bin {
+  id            String    @id @default(uuid())
+  qrCode        String    @unique
+  latitude      Float
+  longitude     Float
+  address       String
+  wardId        String
+  ward          Ward      @relation(fields: [wardId], references: [id])
+  status        BinStatus @default(EMPTY)
+  fillLevel     Int       @default(0) // 0-100 percent
+  capacity      Int       @default(100) // Liters
+  lastCollected DateTime?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  complaints     Complaint[]
+  collectionLogs CollectionLog[]
+  fillLevelLogs  BinFillLog[]
+  routeStops     RouteStop[]
+
+  @@map("bins")
+}
+
+// Tracks fill level history for analytics
+model BinFillLog {
+  id         String    @id @default(uuid())
+  binId      String
+  bin        Bin       @relation(fields: [binId], references: [id], onDelete: Cascade)
+  fillLevel  Int
+  status     BinStatus
+  recordedAt DateTime  @default(now())
+
+  @@map("bin_fill_logs")
+}
+
+// ============================================================
+// COMPLAINTS
+// ============================================================
+
+model Complaint {
+  id          String          @id @default(uuid())
+  ticketNo    String          @unique // e.g. WA-2025-00001
+  citizenId   String
+  citizen     Citizen         @relation(fields: [citizenId], references: [id])
+  binId       String?
+  bin         Bin?            @relation(fields: [binId], references: [id])
+  issueType   IssueType
+  description String?
+  photoUrl    String // Cloudinary URL of complaint photo
+  photoHash   String? // MD5 hash for duplicate detection
+  latitude    Float
+  longitude   Float
+  address     String
+  status      ComplaintStatus @default(PENDING_AI)
+  priority    Int             @default(1) // 1=Low, 2=Medium, 3=High
+
+  // AI Verification fields
+  aiScore     Float? // 0-100 confidence score from Google Vision
+  aiVerified  Boolean   @default(false)
+  aiReason    String? // Reason if rejected
+  aiLabels    Json? // Raw labels returned by Google Vision
+  aiCheckedAt DateTime?
+
+  // Assignment fields
+  contractorId String?
+  contractor   Contractor? @relation(fields: [contractorId], references: [id])
+  assignedAt   DateTime?
+  assignedById String? // Monitor who assigned it
+  deadline     DateTime? // Resolution deadline
+
+  // Resolution fields
+  beforePhotoUrl String?
+  afterPhotoUrl  String?
+  resolvedAt     DateTime?
+  resolutionNote String?
+  closedAt       DateTime?
+  closedById     String? // Monitor who closed it
+
+  // Rating by citizen
+  rating     Int? // 1-5 stars
+  ratingNote String?
+  ratedAt    DateTime?
+
+  // Points
+  pointsAwarded Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pointLog PointLog?
+
+  @@map("complaints")
+}
+
+// ============================================================
+// CONTRACTORS
+// ============================================================
+
+model Contractor {
+  id            String   @id @default(uuid())
+  companyName   String
+  contactPerson String
+  phone         String
+  email         String   @unique
+  address       String?
+  gstNo         String?
+  score         Float    @default(100) // Current performance score
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  trucks       Truck[]
+  complaints   Complaint[]
+  wards        ContractorWard[]
+  scoreHistory ContractorScore[]
+  users        ContractorUser[]
+  payments     ContractorPayment[]
+
+  @@map("contractors")
+}
+
+model ContractorWard {
+  contractorId String
+  wardId       String
+  contractor   Contractor @relation(fields: [contractorId], references: [id], onDelete: Cascade)
+  ward         Ward       @relation(fields: [wardId], references: [id], onDelete: Cascade)
+  assignedAt   DateTime   @default(now())
+
+  @@id([contractorId, wardId])
+  @@map("contractor_wards")
+}
+
+// Monthly performance score per contractor
+model ContractorScore {
+  id              String        @id @default(uuid())
+  contractorId    String
+  contractor      Contractor    @relation(fields: [contractorId], references: [id])
+  month           Int // 1-12
+  year            Int
+  coverageScore   Float // Route coverage % (30% weight)
+  timelinessScore Float // On-time collections (25% weight)
+  complaintScore  Float // Complaint resolution rate (25% weight)
+  complianceScore Float // QR scan compliance (20% weight)
+  totalScore      Float // Weighted total
+  paymentStatus   PaymentStatus @default(PENDING)
+  notes           String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  payment ContractorPayment?
+
+  @@unique([contractorId, month, year])
+  @@map("contractor_scores")
+}
+
+model ContractorPayment {
+  id           String          @id @default(uuid())
+  contractorId String
+  contractor   Contractor      @relation(fields: [contractorId], references: [id])
+  scoreId      String          @unique
+  score        ContractorScore @relation(fields: [scoreId], references: [id])
+  baseAmount   Float
+  deductions   Float           @default(0)
+  finalAmount  Float
+  status       PaymentStatus   @default(PENDING)
+  paidAt       DateTime?
+  notes        String?
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  @@map("contractor_payments")
+}
+
+// ============================================================
+// TRUCKS
+// ============================================================
+
+model Truck {
+  id             String     @id @default(uuid())
+  vehicleNo      String     @unique
+  contractorId   String
+  contractor     Contractor @relation(fields: [contractorId], references: [id])
+  driverId       String?    @unique
+  driver         Driver?    @relation(fields: [driverId], references: [id])
+  isActive       Boolean    @default(true)
+  lastLatitude   Float?
+  lastLongitude  Float?
+  lastLocationAt DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  collectionLogs CollectionLog[]
+  shifts         Shift[]
+
+  @@map("trucks")
+}
+
+// ============================================================
+// SHIFTS & ROUTES
+// ============================================================
+
+// A driver's work shift for a day
+model Shift {
+  id             String      @id @default(uuid())
+  driverId       String
+  driver         Driver      @relation(fields: [driverId], references: [id])
+  truckId        String
+  truck          Truck       @relation(fields: [truckId], references: [id])
+  date           DateTime // The date of this shift
+  scheduledStart DateTime
+  scheduledEnd   DateTime
+  actualStart    DateTime?
+  actualEnd      DateTime?
+  status         ShiftStatus @default(SCHEDULED)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  routes Route[]
+
+  @@map("shifts")
+}
+
+// A route is the collection plan for a shift
+model Route {
+  id            String      @id @default(uuid())
+  shiftId       String
+  shift         Shift       @relation(fields: [shiftId], references: [id])
+  wardId        String
+  ward          Ward        @relation(fields: [wardId], references: [id])
+  status        RouteStatus @default(PENDING)
+  startedAt     DateTime?
+  completedAt   DateTime?
+  totalBins     Int         @default(0)
+  binsCollected Int         @default(0)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  stops RouteStop[]
+
+  @@map("routes")
+}
+
+// Individual bin stop in a route
+model RouteStop {
+  id          String    @id @default(uuid())
+  routeId     String
+  route       Route     @relation(fields: [routeId], references: [id])
+  binId       String
+  bin         Bin       @relation(fields: [binId], references: [id])
+  order       Int // Stop sequence number
+  isCompleted Boolean   @default(false)
+  completedAt DateTime?
+  skipped     Boolean   @default(false)
+  skipReason  String?
+  createdAt   DateTime  @default(now())
+
+  @@map("route_stops")
+}
+
+// ============================================================
+// COLLECTION LOGS
+// ============================================================
+
+model CollectionLog {
+  id          String   @id @default(uuid())
+  truckId     String
+  truck       Truck    @relation(fields: [truckId], references: [id])
+  driverId    String
+  driver      Driver   @relation(fields: [driverId], references: [id])
+  binId       String
+  bin         Bin      @relation(fields: [binId], references: [id])
+  photoUrl    String // After-collection photo
+  latitude    Float // GPS at time of scan
+  longitude   Float
+  gpsAccuracy Float? // GPS accuracy in meters
+  isVerified  Boolean  @default(true)
+  collectedAt DateTime @default(now())
+
+  @@map("collection_logs")
+}
+
+// Tracks driver GPS location history for route verification
+model DriverLocationLog {
+  id         String   @id @default(uuid())
+  driverId   String
+  driver     Driver   @relation(fields: [driverId], references: [id])
+  latitude   Float
+  longitude  Float
+  speed      Float? // km/h
+  recordedAt DateTime @default(now())
+
+  @@map("driver_location_logs")
+}
+
+// ============================================================
+// POINTS SYSTEM
+// ============================================================
+
+model PointLog {
+  id          String      @id @default(uuid())
+  citizenId   String
+  citizen     Citizen     @relation(fields: [citizenId], references: [id])
+  complaintId String?     @unique
+  complaint   Complaint?  @relation(fields: [complaintId], references: [id])
+  points      Int // Positive = earned, Negative = penalty
+  reason      PointReason
+  description String? // Human-readable explanation
+  createdAt   DateTime    @default(now())
+
+  @@map("point_logs")
+}
+
+model Reward {
+  id          String    @id @default(uuid())
+  title       String
+  description String
+  pointsCost  Int
+  category    String // 'transport', 'shopping', 'certificate', etc.
+  imageUrl    String?
+  totalStock  Int? // null = unlimited
+  usedStock   Int       @default(0)
+  isActive    Boolean   @default(true)
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  redemptions Redemption[]
+
+  @@map("rewards")
+}
+
+model Redemption {
+  id         String       @id @default(uuid())
+  citizenId  String
+  citizen    Citizen      @relation(fields: [citizenId], references: [id])
+  rewardId   String
+  reward     Reward       @relation(fields: [rewardId], references: [id])
+  pointsUsed Int
+  status     RewardStatus @default(AVAILABLE)
+  redeemedAt DateTime     @default(now())
+  expiresAt  DateTime?
+  usedAt     DateTime?
+  couponCode String?      @unique // Generated coupon code
+
+  @@map("redemptions")
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+model Notification {
+  id          String             @id @default(uuid())
+  userId      String
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        NotificationType
+  title       String
+  body        String
+  data        Json? // Extra data payload (complaintId, points, etc.)
+  status      NotificationStatus @default(UNREAD)
+  isDelivered Boolean            @default(false) // Was FCM push delivered?
+  deliveredAt DateTime?
+  readAt      DateTime?
+  createdAt   DateTime           @default(now())
+
+  @@map("notifications")
+}
+
+// ============================================================
+// ANALYTICS SNAPSHOTS (Pre-computed for dashboard speed)
+// ============================================================
+
+// Daily snapshot per ward — for fast dashboard loading
+model DailyAnalytics {
+  id                 String   @id @default(uuid())
+  date               DateTime @db.Date
+  wardId             String? // null = city-wide
+  totalComplaints    Int      @default(0)
+  resolvedComplaints Int      @default(0)
+  pendingComplaints  Int      @default(0)
+  rejectedComplaints Int      @default(0)
+  totalCollections   Int      @default(0)
+  binsCollected      Int      @default(0)
+  binsOverflowing    Int      @default(0)
+  avgResolutionHours Float?
+  activeDrivers      Int      @default(0)
+  activeTrucks       Int      @default(0)
+  citizenReports     Int      @default(0)
+  pointsAwarded      Int      @default(0)
+  createdAt          DateTime @default(now())
+
+  @@unique([date, wardId])
+  @@map("daily_analytics")
+}
