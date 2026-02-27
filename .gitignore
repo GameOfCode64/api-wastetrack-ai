@@ -1,5 +1,6 @@
 node_modules
 # Keep environment variables out of version control
 .env
-
+*.json
+wastetrack-ai-eae23056f9f1.json
 /src/generated/prisma
