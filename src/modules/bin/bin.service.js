@@ -8,9 +8,13 @@ import cloudinary from "../../config/cloudinary.js";
 // CONSTANTS
 // ============================================================
 
-const GPS_MATCH_RADIUS_METERS = 50; // Driver must be within 50m of bin
-const BIN_CACHE_TTL = 60 * 5;
-const NEARBY_CACHE_TTL = 60 * 2;
+const GPS_MATCH_RADIUS_METERS = 50;
+const BIN_CACHE_TTL = 60 * 5; // 5 minutes
+const NEARBY_CACHE_TTL = 60 * 2; // 2 minutes
+
+// ============================================================
+// HELPERS
+// ============================================================
 
 // Fill level → BinStatus
 const getFillStatus = (fillLevel) => {
@@ -20,13 +24,9 @@ const getFillStatus = (fillLevel) => {
   return "EMPTY";
 };
 
-// ============================================================
-// HELPERS
-// ============================================================
-
-// Haversine distance between two GPS coordinates — returns metres
+// Haversine distance — returns metres
 const haversineMeters = (lat1, lon1, lat2, lon2) => {
-  const R = 6371000; // Earth radius in metres
+  const R = 6371000;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
   const a =
@@ -37,7 +37,7 @@ const haversineMeters = (lat1, lon1, lat2, lon2) => {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 };
 
-// Haversine in KM (for nearby search)
+// Haversine — returns km
 const haversineKm = (lat1, lon1, lat2, lon2) =>
   haversineMeters(lat1, lon1, lat2, lon2) / 1000;
 
@@ -45,7 +45,7 @@ const haversineKm = (lat1, lon1, lat2, lon2) =>
 const generateQrCode = (binId) =>
   `WASTETRACK:BIN:${binId}:${randomUUID().split("-")[0].toUpperCase()}`;
 
-// Cache keys
+// Cache key helpers
 const binCacheKey = (id) => `bin:${id}`;
 const nearbyCacheKey = (lat, lon, r) =>
   `bins:nearby:${lat.toFixed(3)}:${lon.toFixed(3)}:${r}`;
@@ -162,7 +162,7 @@ export const getAllBins = async ({ wardId, status, isActive, page, limit }) => {
 };
 
 // ============================================================
-// GET BIN BY ID (with Redis cache)
+// GET BIN BY ID  (Redis cache)
 // ============================================================
 
 export const getBinById = async (id) => {
@@ -228,7 +228,7 @@ export const deactivateBin = async (id) => {
 
 // ============================================================
 // IOT SENSOR: UPDATE FILL LEVEL
-// Called automatically by ultrasonic sensor every N minutes
+// Called by ultrasonic sensor bridge every N seconds
 // ============================================================
 
 export const sensorFillUpdate = async ({
@@ -239,7 +239,6 @@ export const sensorFillUpdate = async ({
   batteryLevel,
   sensorId,
 }) => {
-  // Find bin by QR code
   const bin = await prisma.bin.findUnique({ where: { qrCode } });
 
   if (!bin)
@@ -253,25 +252,21 @@ export const sensorFillUpdate = async ({
   const newStatus = getFillStatus(fillLevel);
   const prevStatus = bin.status;
 
-  // Update bin fill level + log it
+  // Update bin + log in one transaction
   await prisma.$transaction([
     prisma.bin.update({
       where: { id: bin.id },
       data: { fillLevel, status: newStatus },
     }),
     prisma.binFillLog.create({
-      data: {
-        binId: bin.id,
-        fillLevel,
-        status: newStatus,
-      },
+      data: { binId: bin.id, fillLevel, status: newStatus },
     }),
   ]);
 
-  // Invalidate Redis cache for this bin
+  // Invalidate cache
   await redisClient.del(binCacheKey(bin.id));
 
-  // Publish live update to monitor dashboard via Redis pub/sub
+  // Publish via Redis pub/sub (picked up by socket bridge if running)
   await redisClient.publish(
     "bin:fillUpdate",
     JSON.stringify({
@@ -289,6 +284,7 @@ export const sensorFillUpdate = async ({
 
   return {
     binId: bin.id,
+    wardId: bin.wardId,
     fillLevel,
     status: newStatus,
     prevStatus,
@@ -302,7 +298,6 @@ export const sensorFillUpdate = async ({
 // ============================================================
 
 export const verifyQrCode = async ({ qrCode, latitude, longitude }) => {
-  // Find bin by QR code
   const bin = await prisma.bin.findUnique({
     where: { qrCode },
     include: { ward: { select: { id: true, name: true, city: true } } },
@@ -319,7 +314,6 @@ export const verifyQrCode = async ({ qrCode, latitude, longitude }) => {
       { statusCode: 400 },
     );
 
-  // ── GPS proximity check ──────────────────────────────────
   const distanceMeters = haversineMeters(
     latitude,
     longitude,
@@ -341,7 +335,6 @@ export const verifyQrCode = async ({ qrCode, latitude, longitude }) => {
     );
   }
 
-  // Return bin info so driver app can confirm before taking photo
   return {
     bin: {
       id: bin.id,
@@ -360,7 +353,6 @@ export const verifyQrCode = async ({ qrCode, latitude, longitude }) => {
 
 // ============================================================
 // STEP 2 — DRIVER SUBMITS PHOTO + GPS → MARK COLLECTED
-// Full verification: GPS + photo + QR → CollectionLog
 // ============================================================
 
 export const scanAndCollect = async ({
@@ -372,7 +364,6 @@ export const scanAndCollect = async ({
   gpsAccuracy,
   photoBuffer,
 }) => {
-  // ── Fetch bin ────────────────────────────────────────────
   const bin = await prisma.bin.findUnique({ where: { id: binId } });
 
   if (!bin)
@@ -380,7 +371,7 @@ export const scanAndCollect = async ({
   if (!bin.isActive)
     throw Object.assign(new Error("Bin is inactive"), { statusCode: 400 });
 
-  // ── Re-verify GPS at submission time ─────────────────────
+  // Re-verify GPS at submission time
   const distanceMeters = haversineMeters(
     latitude,
     longitude,
@@ -402,14 +393,11 @@ export const scanAndCollect = async ({
     );
   }
 
-  // ── Photo is mandatory ───────────────────────────────────
-  if (!photoBuffer) {
+  if (!photoBuffer)
     throw Object.assign(new Error("Photo is required to complete collection"), {
       statusCode: 400,
     });
-  }
 
-  // ── Fetch driver + truck ─────────────────────────────────
   const driver = await prisma.driver.findUnique({
     where: { id: driverId },
     include: { truck: true },
@@ -422,16 +410,15 @@ export const scanAndCollect = async ({
       statusCode: 400,
     });
 
-  // ── Upload photo to Cloudinary ───────────────────────────
+  // Upload photo
   const photoResult = await uploadPhoto(
     photoBuffer,
     "wastetrack/collections",
     `collect_${binId}_${Date.now()}`,
   );
 
-  // ── Run all DB updates in one transaction ─────────────────
+  // Single transaction: log + reset bin + fill log
   const [collectionLog] = await prisma.$transaction([
-    // 1. Create collection log
     prisma.collectionLog.create({
       data: {
         truckId: driver.truck.id,
@@ -444,27 +431,17 @@ export const scanAndCollect = async ({
         isVerified: true,
       },
     }),
-
-    // 2. Reset bin — empty + update lastCollected
     prisma.bin.update({
       where: { id: binId },
-      data: {
-        fillLevel: 0,
-        status: "EMPTY",
-        lastCollected: new Date(),
-      },
+      data: { fillLevel: 0, status: "EMPTY", lastCollected: new Date() },
     }),
-
-    // 3. Log fill level reset
     prisma.binFillLog.create({
       data: { binId, fillLevel: 0, status: "EMPTY" },
     }),
   ]);
 
-  // ── Invalidate cache ─────────────────────────────────────
   await redisClient.del(binCacheKey(binId));
 
-  // ── Publish live update to monitor dashboard ──────────────
   await redisClient.publish(
     "bin:collected",
     JSON.stringify({
@@ -507,13 +484,17 @@ export const getNearbyBins = async ({
   radius,
   status,
 }) => {
+  latitude = parseFloat(latitude);
+  longitude = parseFloat(longitude);
+  radius = parseFloat(radius);
+
   if (!status) {
     const cacheKey = nearbyCacheKey(latitude, longitude, radius);
     const cached = await redisClient.get(cacheKey);
     if (cached) return JSON.parse(cached);
   }
 
-  // Bounding box pre-filter
+  // Bounding box pre-filter (fast DB query)
   const latDelta = radius / 111;
   const lonDelta = radius / (111 * Math.cos((latitude * Math.PI) / 180));
 

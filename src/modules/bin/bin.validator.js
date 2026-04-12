@@ -1,16 +1,20 @@
 import { z } from "zod";
 
 // ── Reusable validate helper ───────────────────────────────
+
 const validate =
   (schema, source = "body") =>
   (req, res, next) => {
     const result = schema.safeParse(source === "query" ? req.query : req.body);
 
     if (!result.success) {
-      const errors = result.error.errors.map((e) => ({
-        field: e.path.join("."),
-        message: e.message,
-      }));
+      const errors =
+        result.error?.issues?.map((e) => ({
+          // ← issues not errors
+          field: e.path.join("."),
+          message: e.message,
+        })) ?? [];
+
       return res
         .status(400)
         .json({ success: false, message: "Validation failed", errors });
@@ -31,24 +35,24 @@ export const createBinSchema = z.object({
 
   latitude: z
     .number({ required_error: "Latitude is required" })
-    .min(-90)
-    .max(90),
+    .min(-90, "Latitude must be >= -90")
+    .max(90, "Latitude must be <= 90"),
 
   longitude: z
     .number({ required_error: "Longitude is required" })
-    .min(-180)
-    .max(180),
+    .min(-180, "Longitude must be >= -180")
+    .max(180, "Longitude must be <= 180"),
 
   address: z
     .string({ required_error: "Address is required" })
     .min(5, "Address too short")
-    .max(300),
+    .max(300, "Address too long"),
 
   capacity: z
     .number()
-    .int()
+    .int("Capacity must be a whole number")
     .min(10, "Minimum capacity is 10 litres")
-    .max(10000)
+    .max(10000, "Maximum capacity is 10,000 litres")
     .default(100),
 });
 
@@ -71,9 +75,9 @@ export const sensorUpdateSchema = z.object({
 
   fillLevel: z
     .number({ required_error: "Fill level is required" })
-    .int()
-    .min(0)
-    .max(100),
+    .int("Fill level must be a whole number")
+    .min(0, "Fill level cannot be negative")
+    .max(100, "Fill level cannot exceed 100"),
 
   // Optional — if sensor has GPS module
   latitude: z.number().min(-90).max(90).optional(),
@@ -90,7 +94,6 @@ export const qrScanSchema = z.object({
     .string({ required_error: "QR code is required" })
     .startsWith("WASTETRACK:BIN:", "Invalid QR code format"),
 
-  // Driver's current GPS at time of scan
   latitude: z
     .number({ required_error: "Your GPS latitude is required" })
     .min(-90)
@@ -106,18 +109,18 @@ export const nearbyQuerySchema = z.object({
   latitude: z
     .string({ required_error: "Latitude is required" })
     .transform(Number)
-    .refine((v) => v >= -90 && v <= 90, "Invalid latitude"),
+    .refine((v) => !isNaN(v) && v >= -90 && v <= 90, "Invalid latitude"),
 
   longitude: z
     .string({ required_error: "Longitude is required" })
     .transform(Number)
-    .refine((v) => v >= -180 && v <= 180, "Invalid longitude"),
+    .refine((v) => !isNaN(v) && v >= -180 && v <= 180, "Invalid longitude"),
 
   radius: z
     .string()
+    .default("2")
     .transform(Number)
-    .refine((v) => v > 0 && v <= 20, "Radius must be 0–20 km")
-    .default("2"),
+    .refine((v) => !isNaN(v) && v > 0 && v <= 20, "Radius must be 0–20 km"),
 
   status: z
     .enum(["EMPTY", "HALF_FULL", "FULL", "OVERFLOWING", "DAMAGED"])
@@ -125,6 +128,7 @@ export const nearbyQuerySchema = z.object({
 });
 
 // ── Middleware exports ─────────────────────────────────────
+
 export const validateCreateBin = validate(createBinSchema);
 export const validateUpdateBin = validate(updateBinSchema);
 export const validateSensorUpdate = validate(sensorUpdateSchema);

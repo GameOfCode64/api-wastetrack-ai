@@ -1,5 +1,7 @@
 import { z } from "zod";
 import * as BinService from "./bin.service.js";
+import prisma from "../../config/db.js";
+import redisClient from "../../config/redis.js";
 
 // ── Reusable query schemas ─────────────────────────────────
 
@@ -32,6 +34,7 @@ const wardBinsQuerySchema = z.object({
 });
 
 // ── Sensor key middleware ──────────────────────────────────
+
 const verifySensorKey = (req, res, next) => {
   const key = req.headers["x-sensor-key"];
   if (!key || key !== process.env.SENSOR_SECRET) {
@@ -48,13 +51,11 @@ const verifySensorKey = (req, res, next) => {
 export const createBin = async (req, res, next) => {
   try {
     const bin = await BinService.createBin(req.body);
-    res
-      .status(201)
-      .json({
-        success: true,
-        message: "Bin created successfully",
-        data: { bin },
-      });
+    res.status(201).json({
+      success: true,
+      message: "Bin created successfully",
+      data: { bin },
+    });
   } catch (err) {
     next(err);
   }
@@ -118,10 +119,10 @@ export const getNearbyBins = async (req, res, next) => {
         bins,
         count: bins.length,
         center: {
-          latitude: req.query.latitude,
-          longitude: req.query.longitude,
+          latitude: parseFloat(req.query.latitude),
+          longitude: parseFloat(req.query.longitude),
         },
-        radius: req.query.radius,
+        radius: parseFloat(req.query.radius),
       },
     });
   } catch (err) {
@@ -130,12 +131,27 @@ export const getNearbyBins = async (req, res, next) => {
 };
 
 // ── IOT SENSOR: FILL LEVEL UPDATE ────────────────────────
+// Two middlewares: key check + async handler
 
 export const sensorFillUpdate = [
   verifySensorKey,
   async (req, res, next) => {
     try {
       const result = await BinService.sensorFillUpdate(req.body);
+
+      // Emit real-time update to all connected clients via Socket.IO
+      const io = req.app.get("io");
+      if (io) {
+        io.emit("bin:fillUpdate", {
+          binId: result.binId,
+          wardId: result.wardId,
+          fillLevel: result.fillLevel,
+          status: result.status,
+          prevStatus: result.prevStatus,
+          updatedAt: new Date(),
+        });
+      }
+
       res.status(200).json({
         success: true,
         message: result.isAlert
@@ -153,11 +169,9 @@ export const sensorFillUpdate = [
 
 export const verifyQrCode = async (req, res, next) => {
   try {
-    // req.body already validated by validateQrScan middleware
     const result = await BinService.verifyQrCode(req.body);
     res.status(200).json({ success: true, data: result });
   } catch (err) {
-    // Return GPS mismatch with extra info for the app
     if (err.code === "GPS_MISMATCH") {
       return res.status(400).json({
         success: false,
@@ -195,10 +209,10 @@ export const scanAndCollect = async (req, res, next) => {
       });
     }
 
-    // Get driver profile from the logged in user
-    const driver = await import("../../config/db.js").then((m) =>
-      m.default.driver.findUnique({ where: { userId: req.user.id } }),
-    );
+    const db = await import("../../config/db.js").then((m) => m.default);
+    const driver = await db.driver.findUnique({
+      where: { userId: req.user.id },
+    });
 
     if (!driver) {
       return res.status(404).json({
@@ -217,11 +231,18 @@ export const scanAndCollect = async (req, res, next) => {
       photoBuffer: req.file.buffer,
     });
 
-    // Emit socket event to monitor dashboard
-    req.app
-      .get("io")
-      .to("monitors")
-      .emit("bin:collected", result.collectionLog);
+    // Emit to monitor dashboard
+    const io = req.app.get("io");
+    if (io) {
+      io.to("monitors").emit("bin:collected", result.collectionLog);
+      // Also emit to public room so citizen app updates
+      io.emit("bin:collected", {
+        binId: req.params.id,
+        fillLevel: 0,
+        status: "EMPTY",
+        collectedAt: new Date(),
+      });
+    }
 
     res.status(200).json({ success: true, data: result });
   } catch (err) {
@@ -266,6 +287,100 @@ export const getBinsByWard = async (req, res, next) => {
     const query = wardBinsQuerySchema.parse(req.query);
     const data = await BinService.getBinsByWard(req.params.wardId, query);
     res.status(200).json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── IOT SENSOR: SIMPLE FILL UPDATE (no auth, no QR) ──────
+const getFillStatus = (fillLevel) => {
+  if (fillLevel >= 100) return "OVERFLOWING";
+  if (fillLevel >= 75) return "FULL";
+  if (fillLevel >= 40) return "HALF_FULL";
+  return "EMPTY";
+};
+
+export const simpleSensorUpdate = async (req, res, next) => {
+  try {
+    console.log("🔍 simpleSensorUpdate body:", req.body);
+    console.log("🔍 Content-Type:", req.headers["content-type"]);
+    const { binId, fillLevel } = req.body;
+
+    if (!binId || fillLevel === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: "binId and fillLevel are required",
+      });
+    }
+
+    if (typeof fillLevel !== "number" || fillLevel < 0 || fillLevel > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "fillLevel must be a number between 0 and 100",
+      });
+    }
+
+    const bin = await prisma.bin.findUnique({ where: { id: binId } });
+    if (!bin) {
+      return res.status(404).json({ success: false, message: "Bin not found" });
+    }
+
+    const newStatus = getFillStatus(fillLevel);
+    const prevStatus = bin.status;
+
+    await prisma.$transaction([
+      prisma.bin.update({
+        where: { id: binId },
+        data: { fillLevel, status: newStatus },
+      }),
+      prisma.binFillLog.create({
+        data: { binId, fillLevel, status: newStatus },
+      }),
+    ]);
+
+    await redisClient.del(`bin:${binId}`);
+
+    const io = req.app.get("io");
+    if (io) {
+      io.emit("bin:fillUpdate", {
+        binId,
+        wardId: bin.wardId,
+        fillLevel,
+        status: newStatus,
+        prevStatus,
+        updatedAt: new Date(),
+      });
+    }
+
+    res.status(200).json({
+      success: true,
+      message:
+        newStatus === "OVERFLOWING" || newStatus === "FULL"
+          ? `⚠️ Alert — bin is ${newStatus}`
+          : "Fill level updated",
+      data: { binId, fillLevel, status: newStatus, prevStatus },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ── GET ALL BINS (no auth, test/demo mode) ────────────────
+
+export const getAllBinsPublic = async (req, res, next) => {
+  try {
+    const bins = await prisma.bin.findMany({
+      where: { isActive: true },
+      orderBy: [{ status: "desc" }, { fillLevel: "desc" }],
+      include: {
+        ward: { select: { id: true, name: true, city: true } },
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      data: { bins, count: bins.length },
+    });
   } catch (err) {
     next(err);
   }
